@@ -39,7 +39,7 @@ import (
 
 const (
 	proxyName       = "mcp-aggregator-proxy"
-	proxyVersion    = "0.2.6"
+	proxyVersion    = "0.2.7"
 	protocolVersion = "2025-03-26"
 )
 
@@ -152,6 +152,7 @@ type httpDownstream struct {
 	client    *http.Client
 	mu        sync.Mutex
 	sessionID string
+	protoVer  string // protocolVersion from initialize; echoed in the MCP-Protocol-Version header
 	conn      bool
 	idc       int64
 	streamCancel context.CancelFunc // cancels the keepalive GET /stream, if any
@@ -192,18 +193,41 @@ func (h *httpDownstream) nextID() json.RawMessage {
 	return json.RawMessage(strconv.FormatInt(n, 10))
 }
 
+// proto returns the protocol version negotiated at initialize, falling back to
+// the baseline constant before the first handshake completes.
+func (h *httpDownstream) proto() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.protoVer != "" {
+		return h.protoVer
+	}
+	return protocolVersion
+}
+
 func (h *httpDownstream) Connect(ctx context.Context) error {
 	h.stopStream()
 	h.mu.Lock()
 	h.sessionID = ""
+	h.protoVer = ""
 	h.conn = false
 	h.mu.Unlock()
-	_, rerr, err := h.requestOnce(ctx, "initialize", initParams())
+	res, rerr, err := h.requestOnce(ctx, "initialize", initParams())
 	if err != nil {
 		return err
 	}
 	if rerr != nil {
 		return fmt.Errorf("initialize error %d: %s", rerr.Code, rerr.Message)
+	}
+	// Record the version the server negotiated; per the MCP spec it must be echoed
+	// in the MCP-Protocol-Version header on every later request. Strict servers
+	// (UE 5.8 ModelContextProtocol plugin) reject a stale one.
+	var initRes struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if json.Unmarshal(res, &initRes) == nil && initRes.ProtocolVersion != "" {
+		h.mu.Lock()
+		h.protoVer = initRes.ProtocolVersion
+		h.mu.Unlock()
 	}
 	h.mu.Lock()
 	h.conn = true
@@ -294,7 +318,7 @@ func (h *httpDownstream) readStream(ctx context.Context, sid string) {
 		return
 	}
 	req.Header.Set("Accept", "text/event-stream")
-	req.Header.Set("MCP-Protocol-Version", protocolVersion)
+	req.Header.Set("MCP-Protocol-Version", h.proto())
 	for k, v := range h.cfg.Headers {
 		req.Header.Set(k, v)
 	}
@@ -349,7 +373,7 @@ func (h *httpDownstream) post(ctx context.Context, msg rpcMessage, isNotify bool
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	req.Header.Set("MCP-Protocol-Version", protocolVersion)
+	req.Header.Set("MCP-Protocol-Version", h.proto())
 	for k, v := range h.cfg.Headers {
 		req.Header.Set(k, v)
 	}
